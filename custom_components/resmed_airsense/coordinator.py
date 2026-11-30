@@ -1,11 +1,17 @@
-"""Persistent BLE link to one AirSense: connect, open session, subscribe, poll, stream, reconnect."""
+"""AirSense data: short scheduled visits (a child process with a real BLE scan), values kept in memory and in the store.
+
+The original persistent-link code (_run/_session) is still in this file but no longer started: the Intel 3165 adapter
+stops delivering data on long sessions and on any session without a continuous scan."""
 from __future__ import annotations
 
 import asyncio
 import base64
 import contextlib
 import datetime as dt
+import json
 import logging
+import os
+import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -20,6 +26,7 @@ from homeassistant.const import CONF_ADDRESS
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.storage import Store
+from homeassistant.util import dt as dt_util
 
 from .const import (
     AUTH_REJECTIONS_FOR_REAUTH,
@@ -44,6 +51,11 @@ from .resmed_air_ble.logs import CloudUpload, parse_cloud_uploads, parse_soundch
 from .resmed_air_ble.summary import DailySummary, last_night, parse_summary_spool
 
 _LOGGER = logging.getLogger(__name__)
+
+VISIT_TIMES = ((7, 30), (9, 0), (10, 30), (12, 0))  # local time (hour, minute) of the daily visits
+FIRST_VISIT_DELAY = 60  # s after start or reload, so a restart or a reload also tests a visit
+VISIT_PROCESS_LIMIT = 180  # s, hard limit for one child process
+_VISIT_LOCK = asyncio.Lock()  # one machine on the adapter at a time, shared by all entries
 
 
 @dataclass
@@ -88,13 +100,7 @@ class AirSenseCoordinator:
     # ---- lifecycle ----------------------------------------------------------------------
 
     async def async_start(self) -> None:
-        self._unsub_adv = bluetooth.async_register_callback(
-            self.hass,
-            self._on_advertisement,
-            bluetooth.BluetoothCallbackMatcher(address=self.address, connectable=True),
-            bluetooth.BluetoothScanningMode.ACTIVE,
-        )
-        self._task = self.entry.async_create_background_task(self.hass, self._run(), f"{DOMAIN} {self.address}")
+        self._task = self.entry.async_create_background_task(self.hass, self._visit_loop(), f"{DOMAIN} {self.address} visits")
 
     async def async_stop(self) -> None:
         if self._unsub_adv:
@@ -163,6 +169,102 @@ class AirSenseCoordinator:
     @callback
     def _on_advertisement(self, _info: bluetooth.BluetoothServiceInfoBleak, _change: Any) -> None:
         self._seen.set()
+
+    # ---- scheduled visits ----------------------------------------------------------------------
+
+    def _seconds_to_next_visit(self) -> float:
+        now = dt_util.now()
+        slots = [now.replace(hour=h, minute=m, second=0, microsecond=0) + dt.timedelta(days=d)
+                 for d in (0, 1) for h, m in VISIT_TIMES]
+        now_utc = now.astimezone(dt.UTC)  # compare real instants: wall-clock arithmetic is an hour off around DST changes
+        return (min(u for u in (slot.astimezone(dt.UTC) for slot in slots) if u > now_utc) - now_utc).total_seconds()
+
+    async def _visit_loop(self) -> None:
+        delay = FIRST_VISIT_DELAY
+        while True:
+            _LOGGER.info("%s: next visit in %.0f min", self.address, delay / 60)
+            await asyncio.sleep(delay)
+            await self._visit_once()
+            delay = self._seconds_to_next_visit()
+
+    async def _visit_once(self) -> None:
+        """One visit: a child process scans, connects, reads everything and prints the result as one JSON line."""
+        async with _VISIT_LOCK:
+            started = time.monotonic()
+            child = os.path.join(os.path.dirname(__file__), "visit_child.py")
+            request = json.dumps({"address": self.address, "client_id": self.entry.data[CONF_CLIENT_ID],
+                                  "master_pair_key": self.entry.data[CONF_MASTER_PAIR_KEY]}).encode()
+            _LOGGER.info("%s: visit starting", self.address)
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    sys.executable, "-u", child,
+                    stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+                try:
+                    out, err = await asyncio.wait_for(proc.communicate(request), VISIT_PROCESS_LIMIT)
+                except (TimeoutError, asyncio.TimeoutError):
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.kill()
+                    await proc.wait()
+                    _LOGGER.error("%s: visit killed, it did not finish in %s s", self.address, VISIT_PROCESS_LIMIT)
+                    return
+                except asyncio.CancelledError:
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.kill()
+                    raise
+                lines = err.decode(errors="replace").splitlines()
+                for line in lines:
+                    _LOGGER.debug("%s: visit: %s", self.address, line)
+                try:
+                    result = json.loads(out.decode().strip().splitlines()[-1])
+                except (ValueError, IndexError):
+                    _LOGGER.error("%s: visit gave no result (exit code %s), last log lines: %s",
+                                  self.address, proc.returncode, " | ".join(lines[-6:]))
+                    return
+                if not result.get("ok"):
+                    _LOGGER.error("%s: visit failed (%s): %s. Last log lines: %s", self.address,
+                                  "Bluetooth stall, the adapter was power-cycled" if result.get("stall") else "error",
+                                  result.get("error"), " | ".join(lines[-6:]))
+                    return
+                self._apply_visit(result["data"])
+                _LOGGER.info("%s: visit done in %.0f s, last night %s", self.address, time.monotonic() - started,
+                             self.data.last_night.day_start.date() if self.data.last_night else "unknown")
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # a broken visit must never stop the schedule
+                _LOGGER.exception("%s: visit crashed", self.address)
+
+    @callback
+    def _apply_visit(self, d: dict[str, Any]) -> None:
+        raw = base64.b64decode(d["summary"])
+        days = parse_summary_spool(raw)  # parse first: a bad result must not leave self.data half updated
+        self.data.version = d["version"]
+        self.data.identity = d["identity"]
+        self.data.cellular = d["cellular"]
+        self.data.settings = d["settings"]
+        self.data.metrics = d["metrics"]
+        self._set_days(days)
+        if up := d.get("last_upload"):
+            self.data.last_upload = CloudUpload(
+                start=dt.datetime.fromisoformat(up["start"]),
+                end=dt.datetime.fromisoformat(up["end"]) if up.get("end") else None,
+                http_statuses=up.get("http", []),
+                items_sent=up.get("items", 0),
+            )
+        if sc := d.get("last_soundcheck"):
+            self.data.last_soundcheck = dt.datetime.fromisoformat(sc)
+        product = self.data.identity.get("Product", {})
+        registry = dr.async_get(self.hass)
+        for device in dr.async_entries_for_config_entry(registry, self.entry.entry_id):
+            registry.async_update_device(
+                device.id,
+                model=product.get("ProductName") or None,
+                model_id=product.get("ProductCode") or None,
+                serial_number=product.get("SerialNumber") or None,
+                sw_version=self.data.identity.get("Software", {}).get("ApplicationIdentifier") or None,
+                hw_version=self.data.identity.get("Hardware", {}).get("HardwareIdentifier") or None,
+            )
+        self._save(raw)
+        self._notify()
 
     # ---- connection loop -------------------------------------------------------------------
 
