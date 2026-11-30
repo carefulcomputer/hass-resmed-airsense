@@ -1,0 +1,82 @@
+name: Sync upstream
+
+# Manual only. Run it from the Actions tab when you want the original project's changes.
+on:
+  workflow_dispatch:
+    inputs:
+      target_branch:
+        description: Branch that carries our changes
+        default: child-process-visits
+        required: true
+      upstream_branch:
+        description: Branch to take from upstream
+        default: main
+        required: true
+
+permissions:
+  contents: write
+  pull-requests: write
+
+env:
+  UPSTREAM_URL: https://github.com/maroliar/hass-resmed-airsense.git
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.target_branch }}
+          fetch-depth: 0
+          # Pushing changes to .github/workflows needs a token with the "workflow" scope.
+          # The default token cannot do that. Add a repo secret SYNC_TOKEN (a PAT) if upstream edits workflows.
+          token: ${{ secrets.SYNC_TOKEN || github.token }}
+
+      - name: Fetch upstream
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "$UPSTREAM_URL"
+          git fetch upstream "${{ inputs.upstream_branch }}"
+
+      - name: Check for new upstream commits
+        id: check
+        run: |
+          behind=$(git rev-list --count HEAD..upstream/${{ inputs.upstream_branch }})
+          echo "behind=$behind" >> "$GITHUB_OUTPUT"
+          echo "Upstream has $behind commit(s) we do not have."
+
+      - name: Merge upstream into our branch
+        id: merge
+        if: steps.check.outputs.behind != '0'
+        run: |
+          if git merge --no-edit -m "Merge upstream/${{ inputs.upstream_branch }} into ${{ inputs.target_branch }}" \
+               upstream/${{ inputs.upstream_branch }}; then
+            echo "conflict=false" >> "$GITHUB_OUTPUT"
+          else
+            git merge --abort
+            echo "conflict=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Push the merge
+        if: steps.check.outputs.behind != '0' && steps.merge.outputs.conflict == 'false'
+        run: git push origin HEAD:${{ inputs.target_branch }}
+
+      # Our changes and upstream's touch the same lines: leave our branch alone and open a PR
+      # from a copy of upstream so the conflicts can be resolved on GitHub or locally.
+      - name: Open a pull request for manual conflict resolution
+        if: steps.merge.outputs.conflict == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN || github.token }}
+        run: |
+          branch="upstream-sync-${{ github.run_id }}"
+          git push origin "upstream/${{ inputs.upstream_branch }}:refs/heads/$branch"
+          gh pr create --base "${{ inputs.target_branch }}" --head "$branch" \
+            --title "Sync upstream (has conflicts)" \
+            --body "Upstream changes conflict with our branch. Resolve locally: git checkout ${{ inputs.target_branch }} && git merge $branch"
+          echo "::warning::Merge conflicts. A pull request was opened to resolve them by hand."
+
+      - name: Keep our main identical to upstream
+        if: steps.check.outputs.behind != '0'
+        continue-on-error: true
+        run: git push origin "upstream/${{ inputs.upstream_branch }}:refs/heads/main"

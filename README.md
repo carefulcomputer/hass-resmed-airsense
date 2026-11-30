@@ -18,6 +18,47 @@ comes off during the night (see the example below).
 > or therapy. Do not rely on it for anything safety-critical or for treatment decisions — that is what your
 > sleep physician, the machine itself and ResMed's own tools are for.
 
+## About this fork
+
+This is a fork of [maroliar/hass-resmed-airsense](https://github.com/maroliar/hass-resmed-airsense). The
+`child-process-visits` branch carries our changes on top of upstream `main` (release 0.1.1). `main` here stays
+identical to upstream.
+
+**What is different**
+
+- **Short scheduled visits instead of a persistent Bluetooth link.** On an Intel 3165 adapter the link stops
+  delivering received data unless the radio scans continuously, and it stalls on long sessions even then. Inside
+  Home Assistant `bleak.BleakScanner` is replaced by a wrapper that never starts a real BlueZ discovery, so the
+  scan never happens. The coordinator now wakes at fixed local times (07:30, 09:00, 10:30 and 12:00, plus 60 s
+  after a start or reload) and runs `visit_child.py` as a child process with a real scan. The child reads
+  everything, prints one JSON line and, after a stall, power-cycles the adapter over D-Bus. The old persistent-link
+  code is still in `coordinator.py` but not started.
+- **Live sensors stay unavailable.** Without a persistent link nothing is pushed or streamed, so the *Live* and
+  *Live while blowing* groups above do not update, and the mask-off event and binary sensor do not fire.
+  Last night, settings, machine and cloud values refresh at each visit.
+- **Graceful child shutdown.** The child stops its scanner and closes the link on SIGTERM, bounded by a timeout, so
+  a cancelled or overlong visit does not leave BlueZ with an open link or a running discovery. The coordinator
+  sends SIGTERM first and SIGKILL only after 8 s.
+- **Rejected pairings are reported.** If the machine rejects the saved pairing (for example the phone app took the
+  slot), the visit counts as an auth failure, and after the same number of consecutive rejections as before the
+  re-pair flow starts again.
+- **"Last successful visit" sensor.** A timestamp sensor showing when a visit was last applied. It survives
+  restarts, so a dashboard or an alert can tell when the data has gone stale.
+
+**Installing this fork with HACS:** add `https://github.com/carefulcomputer/hass-resmed-airsense` as a custom
+repository (category *Integration*) and pick the `child-process-visits` branch when downloading.
+
+**Pulling in upstream changes:** open *Actions → Sync upstream → Run workflow* on this repository. It is manual
+only and never runs by itself. It merges upstream `main` into `child-process-visits` and pushes the result, and
+fast-forwards this fork's `main` to upstream. If the merge conflicts, it leaves our branch untouched and opens a pull
+request to resolve by hand. If upstream edits files under `.github/workflows`, the default token cannot push them:
+add a personal access token with the `workflow` scope as the repository secret `SYNC_TOKEN`.
+The same thing locally:
+
+```bash
+git fetch upstream && git merge upstream/main
+```
+
 ## What you get
 
 Everything the machine exposes to its companion app over Bluetooth, read-only:
