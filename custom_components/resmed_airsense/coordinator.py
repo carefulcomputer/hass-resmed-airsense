@@ -96,6 +96,7 @@ class AirSenseCoordinator:
         # last known non-live data, so sensors survive restarts and out-of-range periods
         self._store: Store[dict[str, Any]] = Store(hass, 1, f"{DOMAIN}.{entry.entry_id}")
         self._summary_raw: str | None = None  # base64 of the last Summary spool
+        self._auth_rejections = 0  # consecutive visits where the machine rejected the pairing
 
     # ---- lifecycle ----------------------------------------------------------------------
 
@@ -202,14 +203,12 @@ class AirSenseCoordinator:
                 try:
                     out, err = await asyncio.wait_for(proc.communicate(request), VISIT_PROCESS_LIMIT)
                 except (TimeoutError, asyncio.TimeoutError):
-                    with contextlib.suppress(ProcessLookupError):
-                        proc.kill()
-                    await proc.wait()
+                    await self._stop_child(proc)
                     _LOGGER.error("%s: visit killed, it did not finish in %s s", self.address, VISIT_PROCESS_LIMIT)
                     return
                 except asyncio.CancelledError:
                     with contextlib.suppress(ProcessLookupError):
-                        proc.kill()
+                        proc.terminate()  # the child cleans up (scanner, link) on SIGTERM
                     raise
                 lines = err.decode(errors="replace").splitlines()
                 for line in lines:
@@ -220,11 +219,21 @@ class AirSenseCoordinator:
                     _LOGGER.error("%s: visit gave no result (exit code %s), last log lines: %s",
                                   self.address, proc.returncode, " | ".join(lines[-6:]))
                     return
+                if result.get("auth"):
+                    self._auth_rejections += 1
+                    _LOGGER.error("%s: the machine rejected the pairing (%s of %s)", self.address,
+                                  self._auth_rejections, AUTH_REJECTIONS_FOR_REAUTH)
+                    if self._auth_rejections >= AUTH_REJECTIONS_FOR_REAUTH:
+                        # another client (for example the phone app) paired and took the only slot
+                        _LOGGER.warning("%s: credentials rejected, re-pairing needed", self.address)
+                        self.entry.async_start_reauth(self.hass)
+                    return
                 if not result.get("ok"):
                     _LOGGER.error("%s: visit failed (%s): %s. Last log lines: %s", self.address,
                                   "Bluetooth stall, the adapter was power-cycled" if result.get("stall") else "error",
                                   result.get("error"), " | ".join(lines[-6:]))
                     return
+                self._auth_rejections = 0
                 self._apply_visit(result["data"])
                 _LOGGER.info("%s: visit done in %.0f s, last night %s", self.address, time.monotonic() - started,
                              self.data.last_night.day_start.date() if self.data.last_night else "unknown")
@@ -232,6 +241,17 @@ class AirSenseCoordinator:
                 raise
             except Exception:  # a broken visit must never stop the schedule
                 _LOGGER.exception("%s: visit crashed", self.address)
+
+    async def _stop_child(self, proc: asyncio.subprocess.Process) -> None:
+        """SIGTERM first so the child can stop its scanner and close the link, SIGKILL after 8 s."""
+        with contextlib.suppress(ProcessLookupError):
+            proc.terminate()
+        try:
+            await asyncio.wait_for(proc.wait(), 8)
+        except (TimeoutError, asyncio.TimeoutError):
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            await proc.wait()
 
     @callback
     def _apply_visit(self, d: dict[str, Any]) -> None:

@@ -12,14 +12,14 @@ Why: the Intel 3165 adapter stops delivering received data during a normal read 
 continuously for the whole session (scanner on: 20 of 20 short visits, off: 0 of about 20). Inside Home Assistant
 `bleak.BleakScanner` is replaced by habluetooth's wrapper, which never starts a real discovery.
 """
-import asyncio, base64, datetime as dt, json, os, sys, time
+import asyncio, base64, datetime as dt, json, os, signal, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)                          # custom_components/resmed_airsense (for resmed_air_ble)
 sys.path.insert(0, "/config/custom_components/resmed_airsense")   # when run from a scratch folder
 from bleak import BleakClient, BleakScanner
 from bleak.exc import BleakError
-from resmed_air_ble import AirSenseClient, AirSenseError, Credentials
+from resmed_air_ble import AirSenseClient, AirSenseError, AuthError, Credentials
 from resmed_air_ble.logs import parse_cloud_uploads, parse_soundchecks
 from resmed_air_ble.summary import last_night, parse_summary_spool
 
@@ -125,11 +125,14 @@ async def visit(req: dict) -> dict:
         await c.stop()
     finally:
         try:
-            await scanner.stop()
-        except Exception as e:  # scanner never started or already stopped
+            await asyncio.wait_for(scanner.stop(), 10)
+        except Exception as e:  # scanner never started, already stopped, or no answer in 10 s
             log("scanner stop", f"{type(e).__name__}: {e}")
-        if cl.is_connected:
-            await cl.disconnect()
+        try:
+            if cl.is_connected:
+                await asyncio.wait_for(cl.disconnect(), 10)
+        except Exception as e:  # a hung disconnect must not hold up the result
+            log("disconnect", f"{type(e).__name__}: {e}")
         log("disconnected")
     return out
 
@@ -149,10 +152,26 @@ async def main() -> int:
             log("adapter recovery FAILED", f"{type(pe).__name__}: {pe} (a host driver reload is needed)")
         print(json.dumps({"ok": False, "stall": True, "error": f"{type(e).__name__}: {e}"}), flush=True)
         return 3
+    except AuthError as e:  # the machine says the pairing is no longer valid (for example the phone app took the slot)
+        log("FAILED", f"AUTH {e}")
+        print(json.dumps({"ok": False, "stall": False, "auth": True, "error": f"{type(e).__name__}: {e}"}), flush=True)
+        return 2
     except Exception as e:
         log("FAILED", f"ERROR {type(e).__name__}: {e}")
         print(json.dumps({"ok": False, "stall": False, "error": f"{type(e).__name__}: {e}"}), flush=True)
         return 2
 
 
-sys.exit(asyncio.run(main()))
+async def runner() -> int:
+    """SIGTERM from the coordinator cancels the visit, so the scanner is stopped and the link closed before exit."""
+    task = asyncio.ensure_future(main())
+    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, task.cancel)
+    try:
+        return await task
+    except asyncio.CancelledError:
+        log("TERMINATED", "asked to stop by the coordinator, cleaned up")
+        print(json.dumps({"ok": False, "stall": False, "error": "terminated"}), flush=True)
+        return 2
+
+
+sys.exit(asyncio.run(runner()))
