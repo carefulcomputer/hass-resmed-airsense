@@ -6,7 +6,7 @@ on:
     inputs:
       target_branch:
         description: Branch that carries our changes
-        default: child-process-visits
+        default: main
         required: true
       upstream_branch:
         description: Branch to take from upstream
@@ -75,8 +75,3 @@ jobs:
             --title "Sync upstream (has conflicts)" \
             --body "Upstream changes conflict with our branch. Resolve locally: git checkout ${{ inputs.target_branch }} && git merge $branch"
           echo "::warning::Merge conflicts. A pull request was opened to resolve them by hand."
-
-      - name: Keep our main identical to upstream
-        if: steps.check.outputs.behind != '0'
-        continue-on-error: true
-        run: git push origin "upstream/${{ inputs.upstream_branch }}:refs/heads/main"

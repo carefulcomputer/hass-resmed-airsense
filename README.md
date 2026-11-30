@@ -21,8 +21,7 @@ comes off during the night (see the example below).
 ## About this fork
 
 This is a fork of [maroliar/hass-resmed-airsense](https://github.com/maroliar/hass-resmed-airsense). The
-`child-process-visits` branch carries our changes on top of upstream `main` (release 0.1.1). `main` here stays
-identical to upstream.
+`main` branch here is upstream `main` (release 0.1.1) plus our changes.
 
 **What is different**
 
@@ -46,11 +45,10 @@ identical to upstream.
   restarts, so a dashboard or an alert can tell when the data has gone stale.
 
 **Installing this fork with HACS:** add `https://github.com/carefulcomputer/hass-resmed-airsense` as a custom
-repository (category *Integration*) and pick the `child-process-visits` branch when downloading.
+repository (category *Integration*) and download it as usual.
 
 **Pulling in upstream changes:** open *Actions → Sync upstream → Run workflow* on this repository. It is manual
-only and never runs by itself. It merges upstream `main` into `child-process-visits` and pushes the result, and
-fast-forwards this fork's `main` to upstream. If the merge conflicts, it leaves our branch untouched and opens a pull
+only and never runs by itself. It merges upstream `main` into this fork's `main` and pushes the result. If the merge conflicts, it leaves our branch untouched and opens a pull
 request to resolve by hand. If upstream edits files under `.github/workflows`, the default token cannot push them:
 add a personal access token with the `workflow` scope as the repository secret `SYNC_TOKEN`.
 The same thing locally:
