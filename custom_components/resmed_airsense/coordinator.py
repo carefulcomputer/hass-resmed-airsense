@@ -70,6 +70,7 @@ class AirSenseData:
     days: list[DailySummary] = field(default_factory=list)
     last_upload: CloudUpload | None = None  # last cloud (myAir/AirView) upload session
     last_soundcheck: dt.datetime | None = None
+    last_visit: dt.datetime | None = None  # when the last visit was applied (UTC)
     last_night: DailySummary | None = None
 
     @property
@@ -125,6 +126,8 @@ class AirSenseCoordinator:
             )
         if sc := stored.get("last_soundcheck"):
             self.data.last_soundcheck = dt.datetime.fromisoformat(sc)
+        if lv := stored.get("last_visit"):
+            self.data.last_visit = dt.datetime.fromisoformat(lv)
         if summary := stored.get("summary"):
             self._summary_raw = summary
             with contextlib.suppress(ValueError, IndexError):
@@ -148,6 +151,7 @@ class AirSenseCoordinator:
                     "items": u.items_sent,
                 } if (u := self.data.last_upload) else None,
                 "last_soundcheck": self.data.last_soundcheck.isoformat() if self.data.last_soundcheck else None,
+                "last_visit": self.data.last_visit.isoformat() if self.data.last_visit else None,
                 "summary": self._summary_raw,
             }
 
@@ -283,6 +287,7 @@ class AirSenseCoordinator:
                 sw_version=self.data.identity.get("Software", {}).get("ApplicationIdentifier") or None,
                 hw_version=self.data.identity.get("Hardware", {}).get("HardwareIdentifier") or None,
             )
+        self.data.last_visit = dt_util.utcnow()
         self._save(raw)
         self._notify()
 

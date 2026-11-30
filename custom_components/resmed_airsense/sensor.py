@@ -165,6 +165,8 @@ SENSORS: tuple[AirSenseSensorDescription, ...] = (
       value_fn=lambda d: ("ok" if d.last_upload.ok else "failed") if d.last_upload else None),
     D(key="last_soundcheck", translation_key="last_soundcheck", device_class=SensorDeviceClass.TIMESTAMP,
       entity_category=DIAG, value_fn=lambda d: d.last_soundcheck),
+    D(key="last_visit", translation_key="last_visit", device_class=SensorDeviceClass.TIMESTAMP,
+      value_fn=lambda d: d.last_visit),  # freshness of everything above: a failing visit never goes unnoticed
     # ---- cellular (4G modem used for AirView/myAir uploads) ---------------------------------------------
     D(key="cellular_data_mode", translation_key="cellular_data_mode", entity_category=DIAG,
       entity_registry_enabled_default=False, value_fn=lambda d: _get(d.cellular, "ConfigurationProfiles", "DataMode")),
