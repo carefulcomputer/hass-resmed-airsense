@@ -6,7 +6,7 @@ stdin : {"address": "AA:BB:..", "client_id": "...", "master_pair_key": "<hex>"} 
 stdout: {"ok": true, "data": {version, identity, cellular, settings, metrics, summary(b64)},
          "timings": {step: seconds}}   or   {"ok": false, "stall": bool, "step": "...", "error": "..."}
 stderr: one timestamped line per step (the coordinator relays them to the HA log). Never prints the key.
-Exit codes: 0 ok, 3 Bluetooth stall (adapter power-cycled over D-Bus first), 2 any other error.
+Exit codes: 0 ok, 3 Bluetooth stall (adapter power-cycled over D-Bus first), 2 any other error (including a machine that was not seen).
 
 Why: the Intel 3165 adapter stops delivering received data during a normal read unless its radio is scanning
 continuously for the whole session (scanner on: 20 of 20 short visits, off: 0 of about 20). Inside Home Assistant
@@ -28,6 +28,10 @@ FRAGMENT_WAIT = 30.0     # seconds without a spool fragment before it counts as 
 VISIT_LIMIT = 120        # hard limit for the whole visit
 T0 = time.monotonic()
 TIMINGS: dict[str, float] = {}
+
+
+class NotSeen(Exception):
+    """The machine did not advertise: it is idle or out of range. The adapter is fine, so it is not power-cycled."""
 
 
 class Stall(Exception):
@@ -85,7 +89,7 @@ async def visit(req: dict) -> dict:
     log("start", addr)
     dev = await BleakScanner.find_device_by_address(addr, timeout=15)
     if not dev:
-        raise Stall("machine not seen in 15 s")
+        raise NotSeen("machine not seen in 15 s")
     log("seen")
     cl = BleakClient(dev, timeout=20)
     scanner = BleakScanner()
@@ -136,6 +140,10 @@ async def main() -> int:
         data = await asyncio.wait_for(visit(req), VISIT_LIMIT)
         print(json.dumps({"ok": True, "data": data, "timings": TIMINGS}), flush=True)
         return 0
+    except NotSeen as e:
+        log("NOT SEEN", f"{e} (the machine is probably idle, the adapter is not touched)")
+        print(json.dumps({"ok": False, "stall": False, "error": f"{type(e).__name__}: {e}"}), flush=True)
+        return 2
     except (Stall, BleakError, TimeoutError, asyncio.TimeoutError) as e:
         log("FAILED", f"STALL {type(e).__name__}: {e}")
         try:
