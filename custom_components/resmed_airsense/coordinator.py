@@ -53,7 +53,7 @@ from .resmed_air_ble.summary import DailySummary, _fields, last_night, parse_rec
 
 _LOGGER = logging.getLogger(__name__)
 
-VISIT_TIMES = ((0, 30), (2, 30), (6, 30), (8, 30))  # local time (hour, minute) of the daily visits
+VISIT_TIMES = ((6, 30), (8, 30))  # local time (hour, minute) of the daily visits
 FIRST_VISIT_DELAY = 60  # s after start or reload, so a restart or a reload also tests a visit
 VISIT_PROCESS_LIMIT = 180  # s, hard limit for one child process
 _VISIT_LOCK = asyncio.Lock()  # one machine on the adapter at a time, shared by all entries

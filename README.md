@@ -33,7 +33,7 @@ sequenceDiagram
     participant BZ as BlueZ adapter
     participant M as AirSense 11
 
-    Note over HA: Wakes at 00:30, 02:30, 06:30 and 08:30<br/>local time, and 60 s after a start or reload
+    Note over HA: Wakes at 06:30 and 08:30<br/>local time, and 60 s after a start or reload
     HA->>C: start, send address and pairing key on stdin
     C->>BZ: real BlueZ scan
     BZ-->>C: machine seen
@@ -91,9 +91,8 @@ The old persistent-link code is still in `coordinator.py`, but it is not started
   sensor turns off, and that change is only pushed over a persistent link. The blueprint file is still in the
   repository, but it will never trigger in this fork. Last night's mask on/off count is not affected, because it
   comes from the daily summary and is read at each visit.
-- **Data is a few hours old at most.** Values refresh at the four daily visit times, which are set in
-  `VISIT_TIMES` in `coordinator.py`. They are tuned to the night: shortly after midnight, 02:30, and two
-  visits around waking. Change them to suit your own routine.
+- **Data is a few hours old at most.** Values refresh at the two daily visit times, 06:30 and 08:30, which are set in
+  `VISIT_TIMES` in `coordinator.py`. Change them to suit your own routine.
 - **A local Bluetooth adapter is required.** The child talks to BlueZ directly, so it needs a Bluetooth adapter on
   the Home Assistant host, on Linux with BlueZ and D-Bus. An ESPHome Bluetooth proxy is not used.
 
