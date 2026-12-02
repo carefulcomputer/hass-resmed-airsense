@@ -157,14 +157,6 @@ SENSORS: tuple[AirSenseSensorDescription, ...] = (
     D(key="tube_connected", translation_key="tube_connected", live=True, value_fn=lambda d: d.events.get("TubeConnected")),
     D(key="leak_alert", translation_key="leak_alert", live=True, value_fn=lambda d: d.events.get("Leak"),
       entity_category=DIAG),
-    D(key="last_cloud_upload", translation_key="last_cloud_upload", device_class=SensorDeviceClass.TIMESTAMP,
-      value_fn=lambda d: (d.last_upload.end or d.last_upload.start) if d.last_upload else None,
-      attrs_fn=lambda d: {"successful": d.last_upload.ok, "http_statuses": d.last_upload.http_statuses,
-                          "items_sent": d.last_upload.items_sent} if d.last_upload else None),
-    D(key="cloud_upload_status", translation_key="cloud_upload_status", entity_category=DIAG,
-      value_fn=lambda d: ("ok" if d.last_upload.ok else "failed") if d.last_upload else None),
-    D(key="last_soundcheck", translation_key="last_soundcheck", device_class=SensorDeviceClass.TIMESTAMP,
-      entity_category=DIAG, value_fn=lambda d: d.last_soundcheck),
     D(key="last_visit", translation_key="last_visit", device_class=SensorDeviceClass.TIMESTAMP,
       value_fn=lambda d: d.last_visit),  # freshness of everything above: a failing visit never goes unnoticed
     # ---- cellular (4G modem used for AirView/myAir uploads) ---------------------------------------------

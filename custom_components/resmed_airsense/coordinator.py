@@ -9,6 +9,7 @@ import base64
 import contextlib
 import datetime as dt
 import json
+import math
 import logging
 import os
 import sys
@@ -48,14 +49,24 @@ from .const import (
 )
 from .resmed_air_ble import FG_THERAPY_STATES, AirSenseClient, AirSenseError, AuthError, Credentials
 from .resmed_air_ble.logs import CloudUpload, parse_cloud_uploads, parse_soundchecks
-from .resmed_air_ble.summary import DailySummary, last_night, parse_summary_spool
+from .resmed_air_ble.summary import DailySummary, _fields, last_night, parse_record, parse_summary_spool
 
 _LOGGER = logging.getLogger(__name__)
 
-VISIT_TIMES = ((7, 30), (9, 0), (10, 30), (12, 0))  # local time (hour, minute) of the daily visits
+VISIT_TIMES = ((0, 30), (2, 30), (6, 30), (8, 30))  # local time (hour, minute) of the daily visits
 FIRST_VISIT_DELAY = 60  # s after start or reload, so a restart or a reload also tests a visit
 VISIT_PROCESS_LIMIT = 180  # s, hard limit for one child process
 _VISIT_LOCK = asyncio.Lock()  # one machine on the adapter at a time, shared by all entries
+
+
+def _record_bytes(v: bytes) -> bytes:
+    """One day record as it sits in a spool: field 2, length-delimited."""
+    n, out = len(v), bytearray()
+    while n >= 0x80:
+        out.append((n & 0x7F) | 0x80)
+        n >>= 7
+    out.append(n)
+    return b"\x12" + bytes(out) + v
 
 
 @dataclass
@@ -157,6 +168,24 @@ class AirSenseCoordinator:
 
         self._store.async_delay_save(data, 10)
 
+    def _summary_days_needed(self) -> int:
+        """Only the days we do not have yet: from the newest stored day (re-read, it may have been unfinished), at most SUMMARY_DAYS."""
+        if not self.data.days:
+            return SUMMARY_DAYS
+        since = self.data.days[-1].day_start - dt.timedelta(days=1)
+        return max(2, min(SUMMARY_DAYS, math.ceil((dt_util.utcnow() - since).total_seconds() / 86400)))
+
+    def _merge_summary(self, new_raw: bytes) -> bytes:
+        """Stored day records older than the newly read ones + the new records, newest SUMMARY_DAYS days only (raw protobuf, same format as one spool)."""
+        def records(raw: bytes) -> list[tuple[dt.datetime, bytes]]:
+            return [(parse_record(v).day_start, _record_bytes(v)) for k, v in _fields(raw) if k == 2 and isinstance(v, bytes)]
+        new = records(new_raw)
+        old = records(base64.b64decode(self._summary_raw)) if self._summary_raw else []
+        first_new = min(t for t, _ in new)
+        merged = sorted([r for r in old if r[0] < first_new] + new, key=lambda r: r[0])
+        newest = merged[-1][0]
+        return b"".join(b for t, b in merged if t > newest - dt.timedelta(days=SUMMARY_DAYS))
+
     def _set_days(self, days: list[DailySummary]) -> None:
         self.data.days = days
         self.data.last_night = last_night(days)
@@ -198,7 +227,8 @@ class AirSenseCoordinator:
             started = time.monotonic()
             child = os.path.join(os.path.dirname(__file__), "visit_child.py")
             request = json.dumps({"address": self.address, "client_id": self.entry.data[CONF_CLIENT_ID],
-                                  "master_pair_key": self.entry.data[CONF_MASTER_PAIR_KEY]}).encode()
+                                  "master_pair_key": self.entry.data[CONF_MASTER_PAIR_KEY],
+                                  "summary_days": self._summary_days_needed()}).encode()
             _LOGGER.info("%s: visit starting", self.address)
             try:
                 proc = await asyncio.create_subprocess_exec(
@@ -259,7 +289,7 @@ class AirSenseCoordinator:
 
     @callback
     def _apply_visit(self, d: dict[str, Any]) -> None:
-        raw = base64.b64decode(d["summary"])
+        raw = self._merge_summary(base64.b64decode(d["summary"]))
         days = parse_summary_spool(raw)  # parse first: a bad result must not leave self.data half updated
         self.data.version = d["version"]
         self.data.identity = d["identity"]
@@ -267,15 +297,6 @@ class AirSenseCoordinator:
         self.data.settings = d["settings"]
         self.data.metrics = d["metrics"]
         self._set_days(days)
-        if up := d.get("last_upload"):
-            self.data.last_upload = CloudUpload(
-                start=dt.datetime.fromisoformat(up["start"]),
-                end=dt.datetime.fromisoformat(up["end"]) if up.get("end") else None,
-                http_statuses=up.get("http", []),
-                items_sent=up.get("items", 0),
-            )
-        if sc := d.get("last_soundcheck"):
-            self.data.last_soundcheck = dt.datetime.fromisoformat(sc)
         product = self.data.identity.get("Product", {})
         registry = dr.async_get(self.hass)
         for device in dr.async_entries_for_config_entry(registry, self.entry.entry_id):

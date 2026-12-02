@@ -3,7 +3,7 @@
 Started by the integration's coordinator, one machine per run:
     python3 -u visit_child.py            (reads ONE json object from stdin, prints ONE json line on stdout)
 stdin : {"address": "AA:BB:..", "client_id": "...", "master_pair_key": "<hex>"}   (the key never appears in argv or logs)
-stdout: {"ok": true, "data": {version, identity, cellular, settings, metrics, summary(b64), last_upload, last_soundcheck},
+stdout: {"ok": true, "data": {version, identity, cellular, settings, metrics, summary(b64)},
          "timings": {step: seconds}}   or   {"ok": false, "stall": bool, "step": "...", "error": "..."}
 stderr: one timestamped line per step (the coordinator relays them to the HA log). Never prints the key.
 Exit codes: 0 ok, 3 Bluetooth stall (adapter power-cycled over D-Bus first), 2 any other error.
@@ -20,7 +20,6 @@ sys.path.insert(0, "/config/custom_components/resmed_airsense")   # when run fro
 from bleak import BleakClient, BleakScanner
 from bleak.exc import BleakError
 from resmed_air_ble import AirSenseClient, AirSenseError, AuthError, Credentials
-from resmed_air_ble.logs import parse_cloud_uploads, parse_soundchecks
 from resmed_air_ble.summary import last_night, parse_summary_spool
 
 SUMMARY_DAYS = 14        # same as the integration's const.SUMMARY_DAYS
@@ -108,20 +107,13 @@ async def visit(req: dict) -> dict:
         out["settings"] = (await limited(c.get("SettingProfiles"), "SettingProfiles")).get("SettingProfiles", {})
         out["metrics"] = (await limited(c.get("MachineMetrics"), "MachineMetrics")).get("MachineMetrics", {})
         now = dt.datetime.now(dt.UTC)
-        raw = await limited(c.spool("Summary", now - dt.timedelta(days=SUMMARY_DAYS), idle_timeout=FRAGMENT_WAIT), "spool Summary", FRAGMENT_WAIT + CALL_LIMIT)
+        raw = await limited(c.spool("Summary", now - dt.timedelta(days=req.get("summary_days", SUMMARY_DAYS)), idle_timeout=FRAGMENT_WAIT), "spool Summary", FRAGMENT_WAIT + CALL_LIMIT)
         days = parse_summary_spool(raw)          # a parse error is a loud failure: nothing is returned as data
         if not days:
             raise RuntimeError("Summary spool is empty")
         n = last_night(days)
         out["summary"] = base64.b64encode(raw).decode()
-        log("summary parsed", f"{len(raw)} bytes, {len(days)} days" + (f", last night {n.day_start:%Y-%m-%d} usage {n.usage_minutes} min" if n else ""))
-        ups = parse_cloud_uploads(await limited(c.spool("CellularActivityEvents", now - dt.timedelta(days=7), idle_timeout=FRAGMENT_WAIT), "spool CellularActivityEvents", FRAGMENT_WAIT + CALL_LIMIT))
-        if ups:
-            u = ups[-1]
-            out["last_upload"] = {"start": u.start.isoformat(), "end": u.end.isoformat() if u.end else None, "http": u.http_statuses, "items": u.items_sent}
-        chk = parse_soundchecks(await limited(c.spool("SoundcheckVector", now - dt.timedelta(days=15), idle_timeout=FRAGMENT_WAIT), "spool SoundcheckVector", FRAGMENT_WAIT + CALL_LIMIT))
-        if chk:
-            out["last_soundcheck"] = chk[-1].isoformat()
+        log("summary parsed", f"asked for {req.get('summary_days', SUMMARY_DAYS)} days, {len(raw)} bytes, {len(days)} days" + (f", last night {n.day_start:%Y-%m-%d} usage {n.usage_minutes} min" if n else ""))
         await c.stop()
     finally:
         try:

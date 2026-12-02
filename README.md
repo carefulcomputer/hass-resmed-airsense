@@ -1,182 +1,199 @@
-# ResMed AirSense — local Bluetooth for Home Assistant
+# ResMed AirSense for Home Assistant: scheduled Bluetooth visits
 
-[![Validate](https://github.com/maroliar/hass-resmed-airsense/actions/workflows/validate.yml/badge.svg)](https://github.com/maroliar/hass-resmed-airsense/actions/workflows/validate.yml)
-[![Tests](https://github.com/maroliar/hass-resmed-airsense/actions/workflows/tests.yml/badge.svg)](https://github.com/maroliar/hass-resmed-airsense/actions/workflows/tests.yml)
-[![HACS Custom](https://img.shields.io/badge/HACS-Custom-41BDF5.svg)](https://hacs.xyz/docs/faq/custom_repositories)
+[![Tests](https://github.com/carefulcomputer/hass-resmed-airsense/actions/workflows/tests.yml/badge.svg)](https://github.com/carefulcomputer/hass-resmed-airsense/actions/workflows/tests.yml)
 
-Custom integration (HACS) that reads a ResMed AirSense 11 CPAP directly over Bluetooth Low Energy — no cloud,
-no myAir account. It exposes the machine's live state, live pressure and leak while you sleep, last night's
-results (usage, AHI, leak, pressure, breathing) and every therapy and comfort setting, as regular Home Assistant
-entities you can chart, keep in history and automate on.
+A Home Assistant custom integration that reads a ResMed AirSense 11 CPAP directly over Bluetooth Low Energy.
+There is no cloud and no myAir account involved. It turns last night's therapy results, the machine's settings and
+its maintenance counters into normal Home Assistant entities you can chart, keep in history and automate on.
 
-Some things people build with it: a morning dashboard of last night's therapy, long-term AHI/leak trends,
-a reminder when usage drops, climate automations around the humidifier — or a soft bedside alarm when the mask
-comes off during the night (see the example below).
+This is a fork of [maroliar/hass-resmed-airsense](https://github.com/maroliar/hass-resmed-airsense). All the
+protocol work, decoding and entities come from that project. The fork changes **how the machine is read**:
+instead of holding a Bluetooth connection open all day, it makes a few short scheduled visits. The reason and
+the trade-offs are below.
 
-> ⚠️ **Not a medical device, not affiliated with ResMed.** This is an independent interoperability project that
-> only *reads* data the machine already exposes to its own companion app. It never changes settings, firmware
-> or therapy. Do not rely on it for anything safety-critical or for treatment decisions — that is what your
-> sleep physician, the machine itself and ResMed's own tools are for.
+> **Not a medical device and not affiliated with ResMed.** This is an independent interoperability project that
+> only *reads* data the machine already exposes to its own companion app. It never changes settings, firmware or
+> therapy. Do not rely on it for anything safety-critical or for treatment decisions.
 
-## About this fork
+## How it works now
 
-This is a fork of [maroliar/hass-resmed-airsense](https://github.com/maroliar/hass-resmed-airsense). The
-`main` branch here is upstream `main` (release 0.1.1) plus our changes.
+The original integration keeps one Bluetooth link to the machine open and listens for pushed updates. On some
+adapters (we hit it on an Intel 3165) that does not hold up. The adapter stops delivering received data unless its
+radio scans continuously for the whole session, and long sessions stall even with a scanner running. Inside
+Home Assistant the scan never really happens, because `bleak.BleakScanner` is replaced by a wrapper that never
+starts a BlueZ discovery.
 
-**What is different**
+So this fork reads the machine in short visits, each run in its own process:
 
-- **Short scheduled visits instead of a persistent Bluetooth link.** On an Intel 3165 adapter the link stops
-  delivering received data unless the radio scans continuously, and it stalls on long sessions even then. Inside
-  Home Assistant `bleak.BleakScanner` is replaced by a wrapper that never starts a real BlueZ discovery, so the
-  scan never happens. The coordinator now wakes at fixed local times (07:30, 09:00, 10:30 and 12:00, plus 60 s
-  after a start or reload) and runs `visit_child.py` as a child process with a real scan. The child reads
-  everything, prints one JSON line and, after a stall, power-cycles the adapter over D-Bus. The old persistent-link
-  code is still in `coordinator.py` but not started.
-- **Live sensors stay unavailable.** Without a persistent link nothing is pushed or streamed, so the *Live* and
-  *Live while blowing* groups above do not update, and the mask-off event and binary sensor do not fire.
-  Last night, settings, machine and cloud values refresh at each visit.
-- **Graceful child shutdown.** The child stops its scanner and closes the link on SIGTERM, bounded by a timeout, so
-  a cancelled or overlong visit does not leave BlueZ with an open link or a running discovery. The coordinator
-  sends SIGTERM first and SIGKILL only after 8 s.
-- **Rejected pairings are reported.** If the machine rejects the saved pairing (for example the phone app took the
-  slot), the visit counts as an auth failure, and after the same number of consecutive rejections as before the
-  re-pair flow starts again.
-- **"Last successful visit" sensor.** A timestamp sensor showing when a visit was last applied. It survives
-  restarts, so a dashboard or an alert can tell when the data has gone stale.
+```mermaid
+sequenceDiagram
+    autonumber
+    participant HA as Home Assistant<br/>(coordinator)
+    participant C as visit_child.py<br/>(child process)
+    participant BZ as BlueZ adapter
+    participant M as AirSense 11
 
-**Installing this fork with HACS:** add `https://github.com/carefulcomputer/hass-resmed-airsense` as a custom
-repository (category *Integration*) and download it as usual.
+    Note over HA: Wakes at 00:30, 02:30, 06:30 and 08:30<br/>local time, and 60 s after a start or reload
+    HA->>C: start, send address and pairing key on stdin
+    C->>BZ: real BlueZ scan
+    BZ-->>C: machine seen
+    C->>M: connect, open session
+    C->>BZ: keep scanner running
+    loop identity, settings, meters, new summary days
+        C->>M: read
+        M-->>C: data
+    end
+    C->>M: close link
+    C-->>HA: one JSON line with everything
+    Note over HA: Merge new days into stored summary,<br/>update entities, save to store,<br/>set "Last successful visit"
 
-**Pulling in upstream changes:** open *Actions → Sync upstream → Run workflow* on this repository. It is manual
-only and never runs by itself. It merges upstream `main` into this fork's `main` and pushes the result. If the merge conflicts, it leaves our branch untouched and opens a pull
-request to resolve by hand. If upstream edits files under `.github/workflows`, the default token cannot push them:
-add a personal access token with the `workflow` scope as the repository secret `SYNC_TOKEN`.
-The same thing locally:
-
-```bash
-git fetch upstream && git merge upstream/main
+    alt Bluetooth stall
+        C->>BZ: power-cycle the adapter over D-Bus
+        C-->>HA: stall error, retry at the next visit
+    else Machine rejects the pairing
+        C-->>HA: auth error
+        Note over HA: After repeated rejections,<br/>start the re-pair flow
+    else Visit runs too long
+        HA->>C: SIGTERM, then SIGKILL after 8 s
+        Note over C: Stops scanner and closes link on SIGTERM
+    end
 ```
+
+What each part does:
+
+- **The coordinator** (`coordinator.py`) sleeps until the next scheduled time, then starts one visit. Only one
+  machine is visited at a time. A failed visit never stops the schedule.
+- **The child** (`visit_child.py`) is a separate Python process that uses plain `bleak`, so its scan is a real
+  BlueZ discovery. It reads everything, prints one JSON line and exits. The pairing key goes in over stdin, so it
+  never appears in a process list or a log. If the adapter jams, it power-cycles it over D-Bus without needing root.
+- **Cleanup is graceful.** The child stops its scanner and closes the link on SIGTERM, with a timeout on each step,
+  so a cancelled or overlong visit does not leave BlueZ holding a link or a discovery. The coordinator sends
+  SIGTERM first and SIGKILL only after 8 seconds.
+- **A rejected pairing is not silent.** If the machine refuses the saved pairing, for example because the phone
+  app took the only slot, the visit is reported as an auth failure. After several in a row, the re-pair flow starts.
+- **Only new days are read.** The coordinator asks for the days since the newest one it already stores (re-reading
+  the last one in case it was unfinished, and never more than 14). The child returns just those, and the
+  coordinator merges them into the stored summary, which keeps the newest 14 days. A visit is shorter, and the
+  machine is busy for less time.
+- **Staleness is visible.** The *Last successful visit* sensor shows when a visit was last applied. It survives
+  restarts, so you can put it on a dashboard or alert when the data goes stale.
+
+The old persistent-link code is still in `coordinator.py`, but it is not started.
+
+### What you give up
+
+- **No cloud-upload or SoundCheck sensors.** The *Last cloud upload*, *Cloud upload status* and *Last SoundCheck*
+  entities were removed. Reading those two logs made each visit longer for little value.
+- **No live values.** Nothing is pushed or streamed, so the machine state, the *Therapy* binary sensor, the
+  *Connected* sensor, live pressure, leak, respiratory rate and the like do not update. The
+  `resmed_airsense_therapy_stopped` event does not fire either.
+- **The mask-off blueprint does not work.** It depends on the *Therapy* sensor turning off. The blueprint file
+  is still in the repository, but it will never trigger in this fork.
+- **Data is a few hours old at most.** Values refresh at the four daily visit times, which are set in
+  `VISIT_TIMES` in `coordinator.py`. They are tuned to the night: shortly after midnight, 02:30, and two
+  visits around waking. Change them to suit your own routine.
+- **A local Bluetooth adapter is required.** The child talks to BlueZ directly, so it needs a Bluetooth adapter on
+  the Home Assistant host, on Linux with BlueZ and D-Bus. An ESPHome Bluetooth proxy is not used.
 
 ## What you get
 
-Everything the machine exposes to its companion app over Bluetooth, read-only:
+All of it is read-only and refreshed at each visit.
 
-| Group | Entities | Updated |
-|---|---|---|
-| **Live** | state (`Standby`/`Therapy`/`MaskFit`…), *Therapy* running (binary), recoverable/system error, test-drive state, humidifier and tube attached, leak alert | pushed instantly |
-| **Live while blowing** | mask / inspiratory / expiratory / target pressure, leak, respiratory rate, tidal volume, minute ventilation, flow limitation, ramp time remaining, motor speed, humidifier and heated-tube power, SpO₂ and heart rate (with an oximeter) | every 5 s during therapy |
-| **Last night** | date + session list, usage hours, mask on/off count, AHI, apnea/hypopnea index, obstructive/central/unclassified apnea index, leak (median/95th/max), pressure (median/95th/max), respiratory rate, tidal volume, minute ventilation | after each session, hourly |
-| **Therapy settings** | mode, min/max/set/start pressure, EPR (on/level/type), ramp (on/time), AutoSet comfort, SmartStart/Stop, mask type, tube type, antibacterial filter, climate control, humidifier (on/level), heated tube (mode/temperature), MaskSense | every 15 min |
-| **Cloud & self-test** | last upload to ResMed's cloud (myAir/AirView) with success/HTTP status, last SoundCheck, cellular data mode/APN/contact period | after each night |
-| **Machine** | therapy/motor/machine run hours, last therapy, last service, settings last changed, replacement reminders (mask/tubing/filter/humidifier), language, time zone, SoundCheck, firmware versions (main, Bluetooth, bootloader, configuration, cellular modem) | every 15 min / on connect |
+| Group | Entities |
+|---|---|
+| **Last night** | date and session list, usage hours, mask on/off count, AHI, apnea and hypopnea index, obstructive, central and unclassified apnea index, leak (median, 95th, max), pressure (median, 95th, max), respiratory rate, tidal volume, minute ventilation |
+| **Therapy settings** | mode, min, max, set and start pressure, EPR, ramp, AutoSet comfort, SmartStart and SmartStop, mask and tube type, antibacterial filter, climate control, humidifier, heated tube, MaskSense |
+| **Cellular** | cellular data mode, APN and cloud contact period |
+| **Machine** | therapy, motor and machine run hours, last therapy, last service, settings last changed, replacement reminders (mask, tubing, filter, humidifier), language, time zone, firmware versions |
+| **Health of the integration** | *Last successful visit* timestamp |
 
-The device page shows model, serial number, firmware and hardware revision.
-The *Therapy* binary sensor turning `on → off` means the blower stopped — the mask came off (AutoStop) or the
-night ended; the event `resmed_airsense_therapy_stopped` (`address`, `from`, `to`) fires at the same moment.
+The device page shows model, serial number, firmware and hardware revision. Less common sensors are disabled by
+default, so enable them on the device page if you want them. Last known values are kept across restarts.
 
-Last-night values come from the machine's daily summary log, whose format is undocumented. Every decoded field
-was matched against the machine's own SD-card summary (`STR.edf`) over 72 nights with zero mismatches, and uses
-ResMed's names and units (AHI and apnea/hypopnea indices, leak 50/70/95/max, mask and target pressure, target EPAP,
-tidal volume, minute ventilation, respiratory rate, Cheyne-Stokes, blower pressure/flow, ambient humidity,
-humidifier and heated-tube temperature/power). Less common sensors are disabled by default — enable them on the
-device page. Last known values are kept across restarts.
+Last-night values come from the machine's daily summary log, whose format is undocumented. The upstream project
+matched every decoded field against the machine's own SD-card summary over 72 nights with no mismatches.
 
-**The machine goes quiet on Bluetooth when idle** (daytime standby): the *Connected* sensor turns off and live values
-become unavailable, while last night's data, settings and meters stay. It reconnects by itself as soon as the machine
-wakes up (touching it or starting therapy).
-
-## Important: Home Assistant *or* the phone app's Bluetooth — not both
+## One pairing at a time: Home Assistant or the phone app
 
 The machine remembers **one Bluetooth pairing** (the code shown on its screen) and accepts **one connection** at a
-time.
+time. Pairing Home Assistant replaces the myAir app's pairing, and pairing the app again replaces Home Assistant's.
+Home Assistant then shows *Re-authentication required* and asks for a new screen code. Stopping the integration
+does not give the app its pairing back.
 
-- Pairing Home Assistant replaces the myAir app's pairing, and pairing the app again replaces Home Assistant's
-  (Home Assistant then shows *Re-authentication required* and asks for a new screen code). Stopping the
-  integration does **not** give the app its pairing back — each side needs its own code, and the last one wins.
-- **The myAir app keeps working for your nightly reports.** The machine uploads each night over its own cellular
-  modem, and the app reads them from ResMed's cloud — no Bluetooth needed (verified: usage, AHI and mask-seal
-  data showed up in a freshly installed, unpaired app). What you give up in the app are its Bluetooth-only
-  features (e.g. the mask-fit test and changing comfort settings from the phone). If the app offers to pair
-  with the machine, decline it to keep Home Assistant connected.
+**The myAir app keeps working for your nightly reports.** The machine uploads each night over its own cellular
+modem and the app reads them from ResMed's cloud, so no Bluetooth is needed. What you lose in the app are its
+Bluetooth-only features, such as the mask-fit test and changing comfort settings from the phone. If the app offers to
+pair with the machine, decline it.
 
 ## Requirements
 
-- Home Assistant with Bluetooth, and a **connectable** Bluetooth path within range of the bedroom:
-  a local adapter, or an **ESPHome Bluetooth proxy with active connections enabled**:
-  ```yaml
-  bluetooth_proxy:
-    active: true
-  ```
-  A passive proxy can see the machine but cannot connect to it.
-- Tested on an AirSense 11 AutoSet (firmware SW04600.17.8.6.0). Other "Air 11" machines (AirCurve 11) likely work.
+- Home Assistant on Linux with a local Bluetooth adapter (BlueZ) within range of the bedroom.
+- An AirSense 11 AutoSet. The upstream project tested firmware SW04600.17.8.6.0. Other Air 11 machines such as the
+  AirCurve 11 will likely work but are untested.
 
 ## Install
 
-1. HACS → Integrations → ⋮ → Custom repositories → add this repository (category *Integration*) → install.
+1. In HACS, open the menu, choose *Custom repositories*, and add
+   `https://github.com/carefulcomputer/hass-resmed-airsense` with the category *Integration*. Then install it.
 2. Restart Home Assistant.
-3. The machine is usually discovered automatically; otherwise *Settings → Devices & services → Add integration →
-   ResMed AirSense*.
-4. Put the machine in Bluetooth pairing mode, press **Submit**, then type the code shown on its screen.
+3. The machine is usually discovered on its own. Otherwise go to *Settings → Devices & services → Add integration*
+   and choose *ResMed AirSense*.
+4. Put the machine in Bluetooth pairing mode, press **Submit**, and type the code shown on its screen.
 
-## Mask-off alert (blueprint)
-
-[![Import blueprint](https://my.home-assistant.io/badges/blueprint_import.svg)](https://my.home-assistant.io/create-link/?redirect=blueprint_import&blueprint_url=https%3A%2F%2Fgithub.com%2Fmaroliar%2Fhass-resmed-airsense%2Fblob%2Fmain%2Fblueprints%2Fautomation%2Fresmed_airsense%2Ftherapy_stopped_alert.yaml)
-
-The blueprint runs your actions when therapy stops during the night (after a minimum time on therapy, inside a
-time window) — e.g. a soft sound on the bedroom speaker. Or write it yourself:
-
-```yaml
-automation:
-  - alias: "CPAP mask off at night"
-    triggers:
-      - trigger: state
-        entity_id: binary_sensor.airsense_therapy
-        from: "on"
-        to: "off"
-    conditions:
-      - condition: time
-        after: "23:00:00"
-        before: "06:30:00"
-    actions:
-      - action: media_player.play_media
-        target:
-          entity_id: media_player.bedroom
-        data:
-          media_content_id: media-source://media_source/local/soft_chime.mp3
-          media_content_type: music
-```
+The first visit runs about a minute after Home Assistant starts, so you can see right away whether it works.
 
 ## Troubleshooting
 
 - **Bug reports:** attach the file from *Settings → Devices & services → ResMed AirSense → ⋮ → Download
-  diagnostics* (pairing keys and serial numbers are redacted), plus a debug log.
-- **Everything unavailable after pairing the phone app:** expected — the machine keeps one pairing. Home Assistant
-  shows a *Re-authentication required* card; follow it with a new screen code.
-- **Last-night sensors lag after a proxy hiccup:** the summary is re-read automatically (retries within seconds,
-  then every 2 minutes).
+  diagnostics*. Pairing keys and serial numbers are redacted. Add a debug log of `custom_components.resmed_airsense`.
+  Check both for personal details before posting them.
+- **Values look old:** check the *Last successful visit* sensor. If it is stale, look in the Home Assistant log for
+  lines starting with `visit`. They say where a visit stopped, and whether the adapter had to be power-cycled.
+- **Everything stops after pairing the phone app:** expected, because the machine keeps one pairing. Follow the
+  *Re-authentication required* card with a new screen code.
+- **The adapter keeps stalling:** if the log says the adapter recovery failed, the host's Bluetooth driver needs a
+  reload or a reboot.
 
-## How it works
+## Keeping up with upstream
 
-Reverse-engineered from the official app for personal interoperability: BLE GATT service `0xFD56` carrying
-ResMed's "FIG" framing (CRC-32 frames) and JSON-RPC. First pairing is an SRP-6a password-authenticated key exchange
-using the on-screen code; reconnections use an HMAC challenge and an AES-256-CBC session. After subscribing, the
-machine pushes state changes, streams live values while it runs, and serves its internal logs (daily summary,
-cloud-upload and self-test logs). Full details: [docs/PROTOCOL.md](docs/PROTOCOL.md). The protocol library
-(`custom_components/resmed_airsense/resmed_air_ble/`) has no Home Assistant dependencies.
+This fork's `main` is upstream `main` plus our changes. To pull in what upstream has done, open
+*Actions → Sync upstream → Run workflow* on this repository. It only runs when you start it. It merges upstream
+`main` into `main` and pushes the result. If the merge conflicts, it leaves `main` alone and opens a pull request so
+you can resolve the conflict by hand. If upstream ever edits files under `.github/workflows`, the default token
+cannot push them, so add a personal access token with the `workflow` scope as the repository secret `SYNC_TOKEN`.
+
+The same thing by hand:
+
+```bash
+git remote add upstream https://github.com/maroliar/hass-resmed-airsense.git
+git fetch upstream
+git merge upstream/main
+```
+
+## Protocol notes
+
+Reverse-engineered from the official app for personal interoperability. The machine speaks BLE GATT service
+`0xFD56` with ResMed's "FIG" framing (CRC-32 frames) and JSON-RPC. First pairing is an SRP-6a key exchange using
+the on-screen code. Reconnections use an HMAC challenge and an AES-256-CBC session. The machine also serves its
+internal logs, and the daily summary log is what the visits read. Details are in
+[docs/PROTOCOL.md](docs/PROTOCOL.md). The protocol library in
+`custom_components/resmed_airsense/resmed_air_ble/` has no Home Assistant dependencies.
 
 ## Development
 
 ```bash
 pip install bleak cryptography pytest
-pytest tests                       # protocol + SRP + simulated device
-pip install -r requirements_test.txt   # Linux: Home Assistant does not run on Windows
-pytest tests_ha                    # config flow / entities with BLE mocked
+pytest tests                          # protocol, SRP and a simulated device
+pip install -r requirements_test.txt  # Linux only, Home Assistant does not run on Windows
+pytest tests_ha                       # config flow and entities with Bluetooth mocked
 
-# dev CLI (Linux + BlueZ), run from custom_components/resmed_airsense/
+# dev CLI (Linux with BlueZ), run from custom_components/resmed_airsense/
 python -m resmed_air_ble pair    <MAC> creds.json
 python -m resmed_air_ble monitor <MAC> creds.json 300
 ```
 
-## License
+## Credits and license
 
-MIT
+Protocol decoding and the original integration are the work of Marcelo Oliveira de Araujo
+([maroliar/hass-resmed-airsense](https://github.com/maroliar/hass-resmed-airsense)). MIT license, see
+[LICENSE](LICENSE).

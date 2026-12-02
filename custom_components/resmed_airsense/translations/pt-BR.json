@@ -364,15 +364,6 @@
       "cellular_contact_period": {
         "name": "Período de contato com a nuvem"
       },
-      "last_cloud_upload": {
-        "name": "Último envio para a nuvem"
-      },
-      "cloud_upload_status": {
-        "name": "Status do envio para a nuvem"
-      },
-      "last_soundcheck": {
-        "name": "Último SoundCheck"
-      },
       "last_visit": {
         "name": "Última visita bem-sucedida"
       }

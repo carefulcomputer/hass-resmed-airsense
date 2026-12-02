@@ -180,10 +180,6 @@ async def test_entities_and_event(hass: HomeAssistant, mock_ble) -> None:
         assert state("last_therapy") == "2026-09-26T05:19:25+00:00"
         assert state("last_service") == "unavailable"
         assert state("bluetooth_firmware") == "ST318.2.13"
-        assert state("last_cloud_upload") == "2026-09-24T03:40:25+00:00"
-        assert hass.states.get("sensor.airsense_12345678901_last_cloud_upload").attributes["successful"] is True
-        assert state("cloud_upload_status") == "ok"
-        assert state("last_soundcheck") == "2026-09-23T11:00:00+00:00"
         assert state("mask_replacement_reminder") == "Off"
         assert state("mask_pressure") == "unavailable"  # live stream only while blowing
         mock_ble.on_event("FGState", "Therapy", {})
@@ -326,5 +322,5 @@ async def test_spool_read_retries_after_lost_fragment(hass: HomeAssistant, mock_
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
         assert calls["CellularActivityEvents"] == 3
-        assert hass.states.get("sensor.airsense_12345678901_cloud_upload_status").state == "ok"
+        assert float(hass.states.get("sensor.airsense_12345678901_usage").state) == 5.22
         assert await hass.config_entries.async_unload(entry.entry_id)
